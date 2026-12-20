@@ -28,6 +28,16 @@ window.__ModuleLoader__.load({
 
     const React = require('react');
     const h = React.createElement;
+    // Optional portal helper: DSH 0.2.2+ / 0.3.0 applies `container-type: inline-size`
+    // to the conversation header row, which traps `position: fixed` overlays unless
+    // they portal to `document.body`. Older builds or minimal test sandboxes without
+    // `react-dom` cleanly fall back to inline rendering.
+    let ReactDOM = null;
+    try {
+      ReactDOM = require('react-dom');
+    } catch {
+      ReactDOM = null;
+    }
 
     /** Dictionary namespace owned by this plugin. */
     const NS = 'session-port';
@@ -302,7 +312,7 @@ window.__ModuleLoader__.load({
       }, [open, anchorRef]);
       if (!open) return null;
       const toneColor = tone === 'error' ? T.error : tone === 'success' ? T.success : T.business;
-      return h(
+      const panel = h(
         'div',
         {
           ref: panelRef,
@@ -362,6 +372,16 @@ window.__ModuleLoader__.load({
               lines.map((line, index) => h('div', { key: `${index}-${line.slice(0, 12)}` }, line)),
             ),
       );
+      if (
+        ReactDOM !== null &&
+        typeof ReactDOM.createPortal === 'function' &&
+        typeof document !== 'undefined' &&
+        document.body !== null &&
+        document.body !== undefined
+      ) {
+        return ReactDOM.createPortal(panel, document.body);
+      }
+      return panel;
     }
 
     // #endregion
@@ -389,6 +409,7 @@ window.__ModuleLoader__.load({
         setPanelOpen(false);
         try {
           const response = await fetch(hostUrl(`/export?sessionId=${encodeURIComponent(String(sessionId ?? ''))}`), {
+            credentials: 'same-origin',
             headers: { accept: 'application/zip' },
           });
           if (!response.ok) {
@@ -789,6 +810,7 @@ window.__ModuleLoader__.load({
       if (typeof target.workspaceId === 'string' && target.workspaceId !== '') params.set('workspaceId', target.workspaceId);
       const response = await fetch(hostUrl(`/import?${params.toString()}`), {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'content-type': 'application/octet-stream', accept: 'application/json' },
         body: file,
       });

@@ -95,8 +95,9 @@ function registerRoutes(ctx, settings) {
         webServer.register({
           kind: 'prefix',
           path: ROUTE_PREFIX,
-          handler: (req, res) => {
-            dispatchRequest(ctx, settings, connection, req, res).catch((error) => {
+          auth: 'required',
+          handler: (req, res, peer) => {
+            dispatchRequest(ctx, settings, connection, req, res, peer).catch((error) => {
               // `dispatchRequest` already answers every expected failure; this is
               // the last resort so a rejection never leaves a socket hanging.
               try {
@@ -113,15 +114,63 @@ function registerRoutes(ctx, settings) {
 }
 
 /**
+ * Build a full request URL string for Connection trust/auth checks without
+ * throwing on malformed `Host` headers.
+ * @param {import('node:http').IncomingMessage} req - request.
+ * @returns {string} absolute HTTP URL.
+ */
+function requestUrlOf(req) {
+  const rawUrl = String(req.url ?? '/');
+  const host = typeof req.headers?.host === 'string' && req.headers.host.trim() !== '' ? req.headers.host.trim() : 'localhost';
+  try {
+    return new URL(rawUrl, `http://${host}`).href;
+  } catch {
+    return new URL(rawUrl, 'http://localhost').href;
+  }
+}
+
+/**
+ * Evaluate the Host Connection trust fence across DSH generations:
+ *  - DSH 0.3.0+ `webServer.register({ auth: 'required' })` runs authorization
+ *    before invoking the handler and passes the admitted `peer` as the 3rd
+ *    argument; calling `connection.admit()` again on a plugin-scoped proxy
+ *    would fail Cordis's inject check for `connection.authentication`.
+ *  - DSH <= 0.2.x ignores `auth: 'required'` (so `peer` is undefined) and
+ *    exposes `connection.requestRejection(req) -> number | undefined`.
+ * @param {object | undefined} connection - the Connection service owning the trust fence.
+ * @param {import('node:http').IncomingMessage} req - incoming HTTP request.
+ * @param {object | undefined} [peer] - already-admitted Peer supplied by DSH 0.3.0+ webServer.
+ * @returns {number | undefined} rejection HTTP status, or undefined when admitted.
+ */
+export function requestRejectionOf(connection, req, peer) {
+  if (peer !== undefined && peer !== null) return undefined;
+  if (typeof connection?.requestRejection === 'function') {
+    return connection.requestRejection(req);
+  }
+  if (typeof connection?.admit === 'function') {
+    const admission = connection.admit({
+      headers: req.headers ?? {},
+      method: req.method ?? 'GET',
+      url: requestUrlOf(req),
+    });
+    return admission !== null && typeof admission === 'object' && typeof admission.rejection === 'number'
+      ? admission.rejection
+      : undefined;
+  }
+  return undefined;
+}
+
+/**
  * Route one fenced request under the plugin prefix.
  * @param {object} ctx - the plugin context.
  * @param {object} settings - resolved settings.
  * @param {object} connection - the Connection service owning the trust fence.
  * @param {import('node:http').IncomingMessage} req - request.
  * @param {import('node:http').ServerResponse} res - response.
+ * @param {object | undefined} [peer] - admitted Peer from DSH 0.3.0+ webServer.
  */
-async function dispatchRequest(ctx, settings, connection, req, res) {
-  const rejection = connection.requestRejection(req);
+async function dispatchRequest(ctx, settings, connection, req, res, peer) {
+  const rejection = requestRejectionOf(connection, req, peer);
   if (rejection !== undefined) {
     res.statusCode = rejection;
     res.end();

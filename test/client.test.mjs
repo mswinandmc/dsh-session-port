@@ -265,3 +265,36 @@ test('registration failures are swallowed so the page keeps booting', () => {
   };
   assert.doesNotThrow(() => plugin.apply(broken));
 });
+
+test('StatusPanel portals to document.body when react-dom is available (DSH 0.3.0 header clip fix)', () => {
+  const { loaded, sandbox } = loadBundle();
+  const portals = [];
+  const react = {
+    ...fakeReact(),
+    // Force `panelOpen` state to true so StatusPanel renders its dialog node.
+    useState: (initial) => [typeof initial === 'boolean' ? true : typeof initial === 'function' ? initial() : initial, () => {}],
+  };
+  const reactDom = {
+    createPortal: (node, container) => {
+      const portal = { kind: 'portal', node, container };
+      portals.push(portal);
+      return portal;
+    },
+  };
+  const plugin = loaded.factory((name) => {
+    if (name === 'react') return react;
+    if (name === 'react-dom') return reactDom;
+    throw new Error(`unexpected require: ${name}`);
+  });
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const exportEntry = registrations.find((entry) => entry.options.id === 'session-port-export');
+  const fragment = exportEntry.component({ sessionId: 'session-demo', t: (k) => k });
+  const statusPanelEl = fragment.args[3];
+  assert.equal(typeof statusPanelEl.args[0], 'function', 'StatusPanel component present');
+  const rendered = statusPanelEl.args[0](statusPanelEl.args[1]);
+  assert.equal(portals.length, 1);
+  assert.equal(rendered.kind, 'portal');
+  assert.equal(rendered.container, sandbox.document.body);
+  assert.equal(rendered.node.args[1].role, 'dialog');
+});

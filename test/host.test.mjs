@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { apply as applyHostPlugin, requestRejectionOf } from '../index.js';
 import { collectAttachmentRefs, parseSessionLog, serializeSessionLog } from '../lib/format.js';
 import {
   DEFAULT_MAX_IMPORT_BYTES,
@@ -1027,4 +1028,201 @@ test('importSession re-points session-log delivery markers at the new session', 
   assert.deepEqual(written[2], events[2]);
   // The source array is untouched.
   assert.equal(events[1].data.sessionId, 'session-original');
+});
+
+test('requestRejectionOf supports both legacy requestRejection (<=0.2.x) and admit (0.3.0+)', () => {
+  const req = { method: 'GET', url: '/session-port/info', headers: { host: '127.0.0.1:62774' } };
+
+  // Legacy DSH <= 0.2.x
+  const legacyDeny = { requestRejection: () => 401 };
+  const legacyAllow = { requestRejection: () => undefined };
+  assert.equal(requestRejectionOf(legacyDeny, req), 401);
+  assert.equal(requestRejectionOf(legacyAllow, req), undefined);
+
+  // DSH 0.3.0+
+  let seen;
+  const modernDeny = {
+    admit: (input) => {
+      seen = input;
+      return { rejection: 403 };
+    },
+  };
+  assert.equal(requestRejectionOf(modernDeny, req), 403);
+  assert.equal(seen.method, 'GET');
+  assert.equal(seen.url, 'http://127.0.0.1:62774/session-port/info');
+
+  const modernAllow = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
+  assert.equal(requestRejectionOf(modernAllow, req), undefined);
+
+  // DSH 0.3.0+ webServer passes an already-admitted `peer` as the 3rd arg,
+  // so `connection.admit()` must NOT be called (calling it on a Cordis proxy
+  // without `connection.authentication` injected throws).
+  const throwingConnection = {
+    admit() {
+      throw new Error('cannot get property "connection.authentication" without inject');
+    },
+  };
+  assert.equal(requestRejectionOf(throwingConnection, req, { principal: { kind: 'owner' } }), undefined);
+
+  // Graceful fallback if future host delegates auth solely to webServer
+  assert.equal(requestRejectionOf({}, req), undefined);
+});
+
+test('host route registration sets auth=required and trusts webServer-admitted peer on DSH 0.3.0', async () => {
+  const { ctx: baseCtx } = fakeContext();
+  const routes = [];
+  const makeRes = () => {
+    let status = 200;
+    let body = '';
+    let resolveDone;
+    const done = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    return {
+      destroyed: false,
+      writableEnded: false,
+      set statusCode(code) {
+        status = code;
+      },
+      get statusCode() {
+        return status;
+      },
+      writeHead(code) {
+        status = code;
+      },
+      end(chunk) {
+        if (chunk !== undefined) body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        this.writableEnded = true;
+        resolveDone();
+      },
+      destroy() {
+        this.destroyed = true;
+        resolveDone();
+      },
+      done,
+      result: () => ({ status, body }),
+    };
+  };
+
+  let admitResult = { peer: { principal: { kind: 'owner' } } };
+  const webServices = {
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    connection: {
+      admit: () => admitResult,
+    },
+  };
+  const hostCtx = {
+    get: (name) => webServices[name] ?? baseCtx.get(name),
+    inject: (_deps, callback) => callback({ get: (name) => webServices[name], effect: (fn) => fn() }),
+    effect: (fn) => fn(),
+    logger: { warn() {} },
+  };
+
+  applyHostPlugin(hostCtx, {});
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].kind, 'prefix');
+  assert.equal(routes[0].path, '/session-port');
+  assert.equal(routes[0].auth, 'required');
+
+  // When DSH 0.3.0 webServer passes an admitted `peer`, handler answers 200
+  // even if `connection.admit()` would throw on Cordis inject guard.
+  webServices.connection.admit = () => {
+    throw new Error('cannot get property "connection.authentication" without inject');
+  };
+  const peerRes = makeRes();
+  routes[0].handler(
+    { method: 'GET', url: '/session-port/info', headers: { host: '127.0.0.1:3080' } },
+    peerRes,
+    { principal: { kind: 'owner' } },
+  );
+  await peerRes.done;
+  assert.equal(peerRes.result().status, 200);
+  const info = JSON.parse(peerRes.result().body);
+  assert.equal(info.ok, true);
+  assert.equal(info.sessionFormatVersion, 4);
+
+  // When `peer` is absent and `admit` rejects, handler answers 401.
+  admitResult = { rejection: 401 };
+  webServices.connection.admit = () => admitResult;
+  const deniedRes = makeRes();
+  routes[0].handler({ method: 'GET', url: '/session-port/info', headers: { host: '127.0.0.1:3080' } }, deniedRes);
+  await deniedRes.done;
+  assert.equal(deniedRes.result().status, 401);
+});
+
+test('exportSession accepts SessionTitleSnapshot object returned by DSH 0.3.0 readTitle', async () => {
+  const { ctx } = fakeContext({
+    readSession: async () => ({
+      session: header,
+      inheritedEventCount: 0,
+      events: events.filter((event) => event.type !== 'session/title'),
+    }),
+    readTitle: async () => ({
+      title: '新版快照标题',
+      source: 'user',
+      eventSeq: 2,
+      updatedAt: 1_700_000_000_300,
+    }),
+  });
+  const exported = await exportSession(ctx, { sessionId: header.id });
+  assert.equal(exported.filename, `新版快照标题-${header.id}.zip`);
+});
+
+test('exportSession packs subagent and legacy descendants while skipping non-subagent forks/side sessions', async () => {
+  const { childHeader, childEvents } = subagentFixture();
+  const legacyChildHeader = {
+    version: 4,
+    id: 'session-legacy-child',
+    createdAt: header.createdAt + 2,
+    cwd,
+    isSeeded: false,
+  };
+  const forkChildHeader = {
+    version: 4,
+    id: 'session-fork-1',
+    createdAt: header.createdAt + 3,
+    cwd,
+    isSeeded: true,
+    origin: 'fork',
+  };
+  const sideChildHeader = {
+    version: 4,
+    id: 'session-side-1',
+    createdAt: header.createdAt + 4,
+    cwd,
+    isSeeded: false,
+    origin: 'side',
+  };
+  const { ctx } = fakeContext({
+    traceSession: async (sessionId) => ({
+      target: { header: { id: sessionId } },
+      ancestors: [],
+      descendants: [
+        { session: { header: childHeader }, descendants: [] },
+        { session: { header: legacyChildHeader }, descendants: [] },
+        { session: { header: forkChildHeader }, descendants: [] },
+        { session: { header: sideChildHeader }, descendants: [] },
+      ],
+      complete: true,
+    }),
+    readSession: async (sessionId) => {
+      if (sessionId === header.id) return { session: header, inheritedEventCount: 0, events };
+      if (sessionId === childHeader.id) return { session: childHeader, inheritedEventCount: 0, events: childEvents };
+      if (sessionId === legacyChildHeader.id) return { session: legacyChildHeader, inheritedEventCount: 0, events: [] };
+      throw new Error(`unexpected read for ${sessionId}`);
+    },
+  });
+  const exported = await exportSession(ctx, { sessionId: header.id, includeAttachments: false });
+  assert.equal(exported.subagentCount, 2);
+  const names = readZipEntries(exported.data).map((entry) => entry.name).sort();
+  assert.deepEqual(names, [
+    'session.v4.jsonl',
+    'subagents/session-child-1/session.v4.jsonl',
+    'subagents/session-legacy-child/session.v4.jsonl',
+  ]);
 });
